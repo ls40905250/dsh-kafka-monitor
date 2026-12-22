@@ -1,0 +1,17 @@
+# 依赖
+node_modules/
+
+# 打包产物（tgz 建议放 GitHub Release，不进仓库）
+*.tgz
+
+# 测试 / 构建临时目录
+install-test*/
+verify-api/
+offline-build/
+smoke/
+
+# 系统 / 编辑器
+.DS_Store
+*.log
+.idea/
+.vscode/

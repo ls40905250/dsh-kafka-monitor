@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Kafka Monitor",
+    "description": "Kafka ops monitoring: consumer group lag, topic watermark, message preview. Connection settings configurable in the panel.",
+    "detail": "README.md"
+  }
+}
