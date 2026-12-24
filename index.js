@@ -646,8 +646,16 @@ async function persist(ctx, pluginName, patch) {
     const next = { ...current }
     if (Array.isArray(patch?.instances)) {
       const list = patch.instances
-        .map(String)
-        .map((s) => s.trim())
+        .map((item) => {
+          if (item && typeof item === 'object') {
+            const name = String(item.name ?? '').trim()
+            const brokers = Array.isArray(item.brokers)
+              ? item.brokers.map(String).join(',')
+              : String(item.brokers ?? '').trim()
+            return name && brokers ? `${name}=${brokers}` : ''
+          }
+          return String(item ?? '').trim()
+        })
         .filter((s) => {
           const eq = s.indexOf('=')
           return eq > 0 && s.slice(eq + 1).trim() !== ''

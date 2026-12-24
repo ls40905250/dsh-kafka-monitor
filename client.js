@@ -96,8 +96,15 @@ window.__ModuleLoader__.load({
 
     function parseRows(list) {
       if (!Array.isArray(list) || !list.length) return [{ name: '', brokers: '' }]
-      return list.map(String).map((row) => {
-        const text = row.trim()
+      return list.map((item) => {
+        // Host 端 /state 返回的是已解析对象 { name, brokers }，不能 String() 成 [object Object]
+        if (item && typeof item === 'object') {
+          const brokers = Array.isArray(item.brokers)
+            ? item.brokers.map(String).join(',')
+            : String(item.brokers ?? '').trim()
+          return { name: String(item.name ?? '').trim(), brokers }
+        }
+        const text = String(item ?? '').trim()
         const eq = text.indexOf('=')
         return eq > 0
           ? { name: text.slice(0, eq).trim(), brokers: text.slice(eq + 1).trim() }
