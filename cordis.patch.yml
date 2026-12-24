@@ -2,8 +2,8 @@
   - id: kafka-monitor
     name: '@local/dsh-kafka-monitor'
     config:
-      brokers:
-        - '10.0.0.1:9092'
+      instances:
+        - 'default = 10.0.0.1:9092'
       clientId: 'dsh-kafka-monitor'
       requestTimeout: 10000
       messagePreviewLimit: 20

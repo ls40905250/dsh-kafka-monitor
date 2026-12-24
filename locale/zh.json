@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Kafka 监控",
-    "description": "Kafka 运维监控工具：消费组 lag、Topic 水位、消息预览，连接参数可在设置面板配置。",
+    "description": "Kafka 多集群运维监控：消费组 lag、Topic 水位、消息预览，实例名与地址可在设置面板配置。",
     "detail": "README.md"
   }
 }

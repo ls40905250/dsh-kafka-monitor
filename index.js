@@ -15,6 +15,8 @@ const MAX_BODY_BYTES = 64 * 1024
 
 /** 默认值，也是 cordis.patch.yml 里的初始配置。 */
 const DEFAULT_BROKERS = ['10.0.0.1:9092']
+const DEFAULT_INSTANCES = ['default = 10.0.0.1:9092']
+const PLACEHOLDER_BROKER = '10.0.0.1:9092'
 const DEFAULT_CLIENT_ID = 'dsh-kafka-monitor'
 const DEFAULT_REQUEST_TIMEOUT = 10000
 const DEFAULT_PREVIEW_LIMIT = 20
@@ -25,10 +27,15 @@ const DEFAULT_PREVIEW_MAX = 100
  * fiber，无需重启；同时 dsh-settings 会把这些字段投影成设置页表单。
  * 用 schemastery 的 z.object（非 Schema.object），避免 JSON Schema 转换时报
  * "schema.additionalProperties must be explicitly true or false"。
+ *
+ * instances: 每项形如 "名称=broker1,broker2"，一个条目代表一个独立 Kafka 集群。
+ * brokers: 旧版平铺字段，仅在 instances 未配置时用于自动迁移（每行视为独立集群）。
  */
 export const Config = z.object({
+  instances: z.array(z.string()).default(DEFAULT_INSTANCES)
+    .description('Kafka 集群实例列表，每项格式「实例名=IP:端口」，同一集群多个 broker 用逗号分隔。').volatile(),
   brokers: z.array(z.string()).default(DEFAULT_BROKERS)
-    .description('Kafka broker 地址列表，格式 IP:端口，可填多个。').volatile(),
+    .description('兼容旧版配置：每行一个 broker，升级后自动按独立集群实例迁移。').volatile(),
   clientId: z.string().default(DEFAULT_CLIENT_ID)
     .description('Kafka 客户端 ID。').volatile(),
   requestTimeout: z.number().min(1000).max(120000).step(1000).default(DEFAULT_REQUEST_TIMEOUT)
@@ -55,6 +62,38 @@ const READONLY_NOTE =
   '若用户要求删除 topic、重置位点、修改配置或发消息，不要调用工具执行，' +
   '只需给出对应的 kafka-topics.sh / kafka-consumer-groups.sh 命令和参数供人工执行，并说明本插件不做修改。'
 
+// 多实例说明：instance 参数既接受设置面板里的实例名，也接受 broker 地址，
+// 避免本地模型在记不住别名时反复追问用户「第一个还是第二个」。
+const INSTANCE_NOTE =
+  ' 【多实例】支持通过 instance 参数指定要查询的 Kafka 集群（填实例名或 IP:端口均可，' +
+  '不填则查默认实例）。不确定有哪些实例时先调用 kafka_list_instances，' +
+  '或在设置 → Kafka 监控查看已配置的实例名。返回结果中的 instance / brokers 标明本次查询的集群。'
+
+const INSTANCE_PARAM = {
+  type: 'string',
+  description: '可选，指定要查询的 Kafka 集群实例名或 broker 地址（如 prod、test、10.161.118.6:30904）。留空使用默认实例。',
+}
+
+/** 按当前配置与 instance 选择器创建 Kafka 客户端；失败时返回结构化提示。 */
+function makeKafka(current, selector) {
+  const chosen = resolveInstance(current.instances, selector)
+  if (!chosen.ok) return chosen
+  const instance = chosen.instance
+  const kafka = new Kafka({
+    clientId: current.clientId,
+    brokers: instance.brokers,
+    requestTimeout: current.requestTimeout,
+    retry: { retries: 1, initialRetryTime: 300 },
+  })
+  return { ok: true, instance, kafka }
+}
+
+const withSource = (value, instance) => ({
+  ...value,
+  instance: instance.name,
+  brokers: instance.brokers,
+})
+
 /** volatile 引用可能是带 get() 的对象，取其值。 */
 function unwrap(value) {
   return value !== null && typeof value === 'object' && typeof value.get === 'function'
@@ -62,18 +101,82 @@ function unwrap(value) {
     : value
 }
 
+/**
+ * 解析实例列表。每项形如 "prod=10.0.0.1:9092,10.0.0.2:9092"；
+ * 没写 "名称=" 时直接用地址当实例名。
+ * 旧版 brokers 数组按「每个地址一个独立集群」迁移，仅在 instances 未配置或仍是占位时触发。
+ */
+function parseInstances(rawInstances, rawBrokers) {
+  const list = []
+  const seen = new Set()
+  const add = (name, brokers) => {
+    const cleanName = String(name || '').trim()
+    const cleanBrokers = brokers.map(String).map((s) => s.trim()).filter(Boolean)
+    if (!cleanName || !cleanBrokers.length) return
+    const key = cleanName.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    list.push({ name: cleanName, brokers: cleanBrokers })
+  }
+  const rows = Array.isArray(rawInstances) ? rawInstances : []
+  for (const row of rows) {
+    const text = String(row || '').trim()
+    if (!text) continue
+    const eq = text.indexOf('=')
+    if (eq > 0) {
+      const name = text.slice(0, eq).trim()
+      const brokers = text.slice(eq + 1).split(/[,;\s]+/)
+      add(name || brokers[0], brokers)
+    } else {
+      add(text, [text])
+    }
+  }
+  const legacy = Array.isArray(rawBrokers)
+    ? rawBrokers.map(String).map((s) => s.trim()).filter(Boolean)
+    : []
+  const legacyReal = legacy.length > 0 && !(legacy.length === 1 && legacy[0] === PLACEHOLDER_BROKER)
+  const onlyPlaceholder = list.length === 0 ||
+    (list.length === 1 && list[0].brokers.length === 1 && list[0].brokers[0] === PLACEHOLDER_BROKER)
+  if (onlyPlaceholder && legacyReal) {
+    return legacy.map((addr) => ({ name: addr, brokers: [addr] }))
+  }
+  return list.length ? list : [{ name: 'default', brokers: [PLACEHOLDER_BROKER] }]
+}
+
+/** 按实例名或 broker 地址定位实例；找不到时返回可用实例清单。 */
+function resolveInstance(instances, selector) {
+  if (selector === undefined || selector === null || !String(selector).trim()) {
+    return { ok: true, instance: instances[0] }
+  }
+  const q = String(selector).trim()
+  const lower = q.toLowerCase()
+  const available = instances.map((i) => ({ name: i.name, brokers: i.brokers }))
+  let hit = instances.find((i) => i.name.toLowerCase() === lower)
+  if (hit) return { ok: true, instance: hit }
+  hit = instances.find((i) => i.brokers.some((b) => b.toLowerCase() === lower))
+  if (hit) return { ok: true, instance: hit }
+  hit = instances.find((i) => i.name.toLowerCase().includes(lower))
+  if (hit) return { ok: true, instance: hit }
+  hit = instances.find((i) => i.brokers.some((b) => b.toLowerCase().includes(lower)))
+  if (hit) return { ok: true, instance: hit }
+  return {
+    ok: false,
+    error: `未知 Kafka 实例: ${q}`,
+    availableInstances: available,
+    hint: '请在 instance 参数里填上面列出的实例名或 broker 地址；也可用 kafka_list_instances 查看。',
+  }
+}
+
 /** 把当前配置读成一份纯值，工具与面板共用。 */
 function readSettings(config) {
-  const rawBrokers = unwrap(config?.brokers)
-  const brokers = Array.isArray(rawBrokers) && rawBrokers.length
-    ? rawBrokers.map(String)
-    : DEFAULT_BROKERS.slice()
+  const instances = parseInstances(unwrap(config?.instances), unwrap(config?.brokers))
   const num = (value, fallback, min, max) => {
     const n = Number(unwrap(value))
     return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback
   }
   return {
-    brokers,
+    instances,
+    brokers: instances[0].brokers.slice(),
     clientId: String(unwrap(config?.clientId) || DEFAULT_CLIENT_ID),
     requestTimeout: num(config?.requestTimeout, DEFAULT_REQUEST_TIMEOUT, 1000, 120000),
     previewLimit: num(config?.messagePreviewLimit, DEFAULT_PREVIEW_LIMIT, 1, 1000),
@@ -100,7 +203,7 @@ export function apply(ctx, config) {
       '或需要排查消费者是否跟不上生产时调用。' +
       'groupId 不填则列出全部消费组概览；填了则给出该组每个 topic/分区的已提交位点、日志末端与 lag。' +
       'topic 可选，用于只查某个主题。返回结构化 JSON，lag 为 null 表示该分区尚未提交位点。' +
-      READONLY_NOTE,
+      INSTANCE_NOTE + READONLY_NOTE,
     parameters: {
       groupId: {
         type: 'string',
@@ -110,16 +213,15 @@ export function apply(ctx, config) {
         type: 'string',
         description: '可选，只展示该 topic 的分区明细。留空展示该消费组消费的全部 topic。',
       },
+      instance: INSTANCE_PARAM,
     },
     output: { schema: objectSchema, render: renderJson },
     async execute(args, exec) {
       const current = settings()
-      const kafka = new Kafka({
-        clientId: current.clientId,
-        brokers: current.brokers,
-        requestTimeout: current.requestTimeout,
-        retry: { retries: 1, initialRetryTime: 300 },
-      })
+      const chosen = makeKafka(current, args.instance)
+      if (!chosen.ok) return chosen
+      const instance = chosen.instance
+      const kafka = chosen.kafka
       const admin = kafka.admin()
       try {
         await admin.connect()
@@ -133,12 +235,12 @@ export function apply(ctx, config) {
           : groups
         if (args.groupId && targets.length === 0) {
           // 只读提示：查不到时把真实存在的消费组列出来，方便改用正确 ID
-          return {
+          return withSource({
             ok: false,
             error: `消费组不存在: ${args.groupId}`,
             availableGroups: groups.map((g) => g.groupId),
             hint: '请从上表选一个真实存在的 groupId 重试；留空则列出全部消费组。',
-          }
+          }, instance)
         }
 
         const result = []
@@ -199,9 +301,9 @@ export function apply(ctx, config) {
             partitions: rows,
           })
         }
-        return { ok: true, groupCount: result.length, groups: result }
+        return withSource({ ok: true, groupCount: result.length, groups: result }, instance)
       } catch (e) {
-        return fail(e)
+        return withSource(fail(e), instance)
       } finally {
         try { await admin.disconnect() } catch (e) {}
       }
@@ -215,31 +317,30 @@ export function apply(ctx, config) {
       '查看 Kafka 的 topic 列表、分区数、副本情况与每个分区的高低水位和消息量。' +
       '当用户问「有哪些 topic」「某个 topic 有几个分区」「分区消息量」「水位」「topic 详情」' +
       '或需要了解主题规模时调用。topic 不填则列出全部主题；填了则展示该主题每个分区的 low/high/消息数。' +
-      '返回结构化 JSON。' + READONLY_NOTE,
+      '返回结构化 JSON。' + INSTANCE_NOTE + READONLY_NOTE,
     parameters: {
       topic: {
         type: 'string',
         description: '可选，指定要查看的 topic 名。留空则列出全部 topic。',
       },
+      instance: INSTANCE_PARAM,
     },
     output: { schema: objectSchema, render: renderJson },
     async execute(args, exec) {
       const current = settings()
-      const kafka = new Kafka({
-        clientId: current.clientId,
-        brokers: current.brokers,
-        requestTimeout: current.requestTimeout,
-        retry: { retries: 1, initialRetryTime: 300 },
-      })
+      const chosen = makeKafka(current, args.instance)
+      if (!chosen.ok) return chosen
+      const instance = chosen.instance
+      const kafka = chosen.kafka
       const admin = kafka.admin()
       try {
         await admin.connect()
         const topics = await admin.listTopics() // kafkajs 直接返回字符串数组
-        if (aborted(exec)) return { ok: false, error: 'cancelled' }
+        if (aborted(exec)) return withSource({ ok: false, error: 'cancelled' }, instance)
 
         const targets = args.topic ? topics.filter((t) => t === args.topic) : topics
         if (args.topic && targets.length === 0) {
-          return { ok: false, error: `topic 不存在: ${args.topic}` }
+          return withSource({ ok: false, error: `topic 不存在: ${args.topic}` }, instance)
         }
 
         // 副本/ISR 信息（拿不到就留空，不影响水位）
@@ -283,9 +384,9 @@ export function apply(ctx, config) {
             partitions,
           })
         }
-        return { ok: true, topicCount: result.length, topics: result }
+        return withSource({ ok: true, topicCount: result.length, topics: result }, instance)
       } catch (e) {
-        return fail(e)
+        return withSource(fail(e), instance)
       } finally {
         try { await admin.disconnect() } catch (e) {}
       }
@@ -301,13 +402,14 @@ export function apply(ctx, config) {
       '或需要确认消息格式/内容时调用。' +
       'topic 必填；partition 可选，不填则每个分区各取一部分；limit 为总条数上限，超过配置上限会被截断。' +
       '返回消息的分区、位点、key、value、时间戳，value 为原始字符串。' +
-      '注意：这是只读抽样，不会提交消费位点，不影响真实消费组。' + READONLY_NOTE,
+      '注意：这是只读抽样，不会提交消费位点，不影响真实消费组。' + INSTANCE_NOTE + READONLY_NOTE,
     parameters: {
       topic: {
         type: 'string',
         required: true,
         description: '要预览消息的 topic 名。',
       },
+      instance: INSTANCE_PARAM,
       partition: {
         type: 'number',
         description: '可选，只看指定分区。留空则所有分区各取一部分。',
@@ -321,6 +423,9 @@ export function apply(ctx, config) {
     async execute(args, exec) {
       if (!args.topic) return { ok: false, error: 'topic 不能为空' }
       const current = settings()
+      const chosen = makeKafka(current, args.instance)
+      if (!chosen.ok) return chosen
+      const instance = chosen.instance
       const previewLimit = current.previewLimit
       const previewMax = current.previewMax
       let limit = Number(args.limit || previewLimit)
@@ -328,33 +433,28 @@ export function apply(ctx, config) {
       const truncatedByConfig = limit > previewMax
       if (truncatedByConfig) limit = previewMax
 
-      const kafka = new Kafka({
-        clientId: current.clientId,
-        brokers: current.brokers,
-        requestTimeout: current.requestTimeout,
-        retry: { retries: 1, initialRetryTime: 300 },
-      })
+      const kafka = chosen.kafka
       const admin = kafka.admin()
       let offsets
       try {
         await admin.connect()
         const topics = await admin.listTopics() // kafkajs 直接返回字符串数组
         if (!topics.includes(args.topic)) {
-          return { ok: false, error: `topic 不存在: ${args.topic}` }
+          return withSource({ ok: false, error: `topic 不存在: ${args.topic}` }, instance)
         }
         offsets = await admin.fetchTopicOffsets(args.topic)
       } catch (e) {
-        return fail(e)
+        return withSource(fail(e), instance)
       } finally {
         try { await admin.disconnect() } catch (e) {}
       }
-      if (aborted(exec)) return { ok: false, error: 'cancelled' }
+      if (aborted(exec)) return withSource({ ok: false, error: 'cancelled' }, instance)
 
       let parts = offsets
       if (args.partition !== undefined && args.partition !== null) {
         parts = offsets.filter((o) => o.partition === Number(args.partition))
         if (parts.length === 0) {
-          return { ok: false, error: `分区不存在: ${args.partition}` }
+          return withSource({ ok: false, error: `分区不存在: ${args.partition}` }, instance)
         }
       }
 
@@ -415,18 +515,40 @@ export function apply(ctx, config) {
           new Promise((r) => setTimeout(r, timeoutMs)),
         ])
       } catch (e) {
-        return fail(e)
+        return withSource(fail(e), instance)
       } finally {
         try { await consumer.disconnect() } catch (e) {}
       }
 
-      return {
+      return withSource({
         ok: true,
         topic: args.topic,
         returned: collected.length,
         limit,
         truncatedByConfig,
         messages: collected,
+      }, instance)
+    },
+  }))
+
+  // ---------- 工具 4：列出已配置的集群实例（只读） ----------
+  tools.register(defineTool({
+    name: 'kafka_list_instances',
+    description:
+      '列出当前设置面板里配置的所有 Kafka 集群实例（实例名与 broker 地址）。' +
+      '当用户问「有哪些 Kafka 集群」「能查哪几个环境」「有哪些实例」时调用；' +
+      '不确定 instance 参数该填什么时也先调用本工具。' +
+      '返回结构化 JSON，后续工具用 instance 参数填这里的 name 或 brokers 即可精确选中某个集群。' +
+      READONLY_NOTE,
+    parameters: {},
+    output: { schema: objectSchema, render: renderJson },
+    async execute() {
+      const current = settings()
+      return {
+        ok: true,
+        defaultInstance: current.instances[0].name,
+        instanceCount: current.instances.length,
+        instances: current.instances.map((i) => ({ name: i.name, brokers: i.brokers })),
       }
     },
   }))
@@ -522,6 +644,16 @@ async function persist(ctx, pluginName, patch) {
 
   await editor.edit(entry, (current) => {
     const next = { ...current }
+    if (Array.isArray(patch?.instances)) {
+      const list = patch.instances
+        .map(String)
+        .map((s) => s.trim())
+        .filter((s) => {
+          const eq = s.indexOf('=')
+          return eq > 0 && s.slice(eq + 1).trim() !== ''
+        })
+      if (list.length) next.instances = list
+    }
     if (Array.isArray(patch?.brokers)) {
       const list = patch.brokers.map(String).filter((s) => s.trim() !== '')
       if (list.length) next.brokers = list

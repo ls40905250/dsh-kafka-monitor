@@ -22,12 +22,15 @@ window.__ModuleLoader__.load({
     const zh = {
       'nav': 'Kafka 监控',
       'heading': 'Kafka 连接配置',
-      'intro': '监控工具（消费组 lag、Topic 水位、消息预览）使用以下连接参数。保存后立即生效，无需重启 DSH。',
-      'title.brokers': 'Broker 地址',
-      'desc.brokers': '每行一个，格式 IP:端口。可填多个 broker。',
+      'intro': '监控工具（消费组 lag、Topic 水位、消息预览）通过 instance 参数选择集群。保存后立即生效，无需重启 DSH。',
+      'title.instances': 'Kafka 集群实例',
+      'desc.instances': '每个实例是一个独立的 Kafka 集群。第一列是实例名（对话里用 instance 参数指定），第二列填 broker 地址；同一集群多个 broker 用逗号分隔。',
+      'col.name': '实例名',
+      'col.brokers': 'Broker 地址',
+      'placeholder.name': '如 prod / test',
       'placeholder.brokers': '10.0.0.1:9092',
-      'action.addBroker': '+ 添加一行',
-      'action.delBroker': '删除',
+      'action.addInstance': '+ 添加集群实例',
+      'action.delInstance': '删除',
       'title.clientId': '客户端 ID',
       'desc.clientId': '连接 Kafka 时使用的 clientId。',
       'title.timeout': '请求超时（毫秒）',
@@ -52,12 +55,15 @@ window.__ModuleLoader__.load({
     const en = {
       'nav': 'Kafka Monitor',
       'heading': 'Kafka connection',
-      'intro': 'The monitoring tools (group lag, topic watermark, message preview) use these connection settings. Changes apply immediately after Save, no DSH restart needed.',
-      'title.brokers': 'Broker addresses',
-      'desc.brokers': 'One per line, format IP:port. Multiple brokers allowed.',
+      'intro': 'The monitoring tools (group lag, topic watermark, message preview) select a cluster via the instance parameter. Changes apply immediately after Save, no DSH restart needed.',
+      'title.instances': 'Kafka cluster instances',
+      'desc.instances': 'Each row is an independent Kafka cluster. Column 1 is the instance name (used as the instance parameter in chat), column 2 is the broker address; separate multiple brokers of one cluster with commas.',
+      'col.name': 'Instance name',
+      'col.brokers': 'Broker addresses',
+      'placeholder.name': 'e.g. prod / test',
       'placeholder.brokers': '10.0.0.1:9092',
-      'action.addBroker': '+ Add row',
-      'action.delBroker': 'Remove',
+      'action.addInstance': '+ Add cluster instance',
+      'action.delInstance': 'Remove',
       'title.clientId': 'Client ID',
       'desc.clientId': 'clientId used when connecting to Kafka.',
       'title.timeout': 'Request timeout (ms)',
@@ -86,6 +92,27 @@ window.__ModuleLoader__.load({
           ? String(values[key])
           : whole
       ))
+    }
+
+    function parseRows(list) {
+      if (!Array.isArray(list) || !list.length) return [{ name: '', brokers: '' }]
+      return list.map(String).map((row) => {
+        const text = row.trim()
+        const eq = text.indexOf('=')
+        return eq > 0
+          ? { name: text.slice(0, eq).trim(), brokers: text.slice(eq + 1).trim() }
+          : { name: text, brokers: text }
+      })
+    }
+
+    function serializeRows(rows) {
+      return rows
+        .map((r) => ({
+          name: String(r?.name ?? '').trim(),
+          brokers: String(r?.brokers ?? '').trim(),
+        }))
+        .filter((r) => r.name && r.brokers)
+        .map((r) => `${r.name}=${r.brokers}`)
     }
 
     async function call(action, body) {
@@ -139,8 +166,12 @@ window.__ModuleLoader__.load({
   border:1px solid var(--dsw-alias-border-l2); background:var(--dsw-alias-bg-layer-2);
   color:var(--dsw-alias-label-primary); width:100%; box-sizing:border-box; }
 .km-num { width:150px; }
-.km-broker-row { display:flex; gap:8px; align-items:center; }
-.km-broker-row .km-input { flex:1; }
+.km-instance-row { display:flex; gap:8px; align-items:center; }
+.km-instance-row .km-name { flex:0 0 140px; }
+.km-instance-row .km-brokers { flex:1; }
+.km-col-head { display:flex; gap:8px; font-size:12px; color:var(--dsw-alias-label-secondary); }
+.km-col-head .km-name { flex:0 0 140px; }
+.km-col-head .km-brokers { flex:1; }
 .km-btn { padding:6px 14px; border-radius:6px; cursor:pointer; font-size:12px;
   border:1px solid var(--dsw-alias-border-l2); background:var(--dsw-alias-bg-layer-2);
   color:var(--dsw-alias-label-primary); }
@@ -185,7 +216,9 @@ window.__ModuleLoader__.load({
         if (!dirty) return
         setBusy(true)
         try {
-          const next = await call('set', { ...pending })
+          const payload = { ...pending }
+          delete payload.rows
+          const next = await call('set', payload)
           setState(next)
           setPending({})
           setError(undefined)
@@ -213,10 +246,14 @@ window.__ModuleLoader__.load({
           h('p', { className: 'km-errorslot' }, error === undefined ? t('loading') : t('error.load', { error })))
       }
 
-      const brokers = Array.isArray(value('brokers')) && value('brokers').length
-        ? value('brokers').slice()
-        : ['']
-      const setBrokers = (list) => edit('brokers', list)
+      const rows = Array.isArray(pending.rows)
+        ? pending.rows
+        : parseRows(state?.settings?.instances)
+      const setRows = (next) => setPending((cur) => ({
+        ...cur,
+        rows: next,
+        instances: serializeRows(next),
+      }))
 
       const numField = (titleKey, descKey, field) => h('div', { className: 'km-field' },
         h('label', { className: 'km-label', htmlFor: `km-${field}` }, t(titleKey)),
@@ -234,27 +271,40 @@ window.__ModuleLoader__.load({
           h('div', { className: 'km-group-title' }, t('group.conn')),
 
           h('div', { className: 'km-field' },
-            h('label', { className: 'km-label' }, t('title.brokers')),
-            ...brokers.map((broker, index) => h('div', { className: 'km-broker-row', key: index },
+            h('label', { className: 'km-label' }, t('title.instances')),
+            h('div', { className: 'km-col-head' },
+              h('span', { className: 'km-name' }, t('col.name')),
+              h('span', { className: 'km-brokers' }, t('col.brokers'))),
+            ...rows.map((row, index) => h('div', { className: 'km-instance-row', key: index },
               h('input', {
-                className: 'km-input', type: 'text', value: broker, disabled: busy,
-                placeholder: t('placeholder.brokers'),
+                className: 'km-input km-name', type: 'text', value: row.name, disabled: busy,
+                placeholder: t('placeholder.name'),
                 onChange: (e) => {
-                  const next = brokers.slice(); next[index] = e.target.value
-                  setBrokers(next)
+                  const next = rows.slice()
+                  next[index] = { ...next[index], name: e.target.value }
+                  setRows(next)
                 },
               }),
-              brokers.length > 1
+              h('input', {
+                className: 'km-input km-brokers', type: 'text', value: row.brokers, disabled: busy,
+                placeholder: t('placeholder.brokers'),
+                onChange: (e) => {
+                  const next = rows.slice()
+                  next[index] = { ...next[index], brokers: e.target.value }
+                  setRows(next)
+                },
+              }),
+              rows.length > 1
                 ? h('button', {
                   type: 'button', className: 'km-btn', disabled: busy,
-                  onClick: () => setBrokers(brokers.filter((_, i) => i !== index)),
-                }, t('action.delBroker'))
+                  onClick: () => setRows(rows.filter((_, i) => i !== index)),
+                }, t('action.delInstance'))
                 : null)),
             h('button', {
               type: 'button', className: 'km-btn', disabled: busy,
-              onClick: () => setBrokers([...brokers, '']),
-            }, t('action.addBroker')),
-            h('p', { className: 'km-desc' }, t('desc.brokers'))),
+              onClick: () => setRows([...rows, { name: '', brokers: '' }]),
+            }, t('action.addInstance')),
+            h('p', { className: 'km-desc' }, t('desc.instances'))),
 
           h('div', { className: 'km-field' },
             h('label', { className: 'km-label', htmlFor: 'km-clientId' }, t('title.clientId')),

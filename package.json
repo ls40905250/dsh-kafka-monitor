@@ -1,7 +1,7 @@
 {
   "name": "@local/dsh-kafka-monitor",
-  "version": "1.0.0",
-  "description": "Kafka 运维监控工具插件：消费组 lag、Topic 分区水位、消息预览，带设置面板。兼容 DSH 0.2.2-rc.5 与 0.3.0-rc.x",
+  "version": "1.1.0",
+  "description": "Kafka 运维监控工具插件：多集群实例、消费组 lag、Topic 分区水位、消息预览，带设置面板。兼容 DSH 0.2.2-rc.5 与 0.3.0-rc.x",
   "type": "module",
   "main": "index.js",
   "license": "MIT",
